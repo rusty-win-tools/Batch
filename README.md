@@ -4,7 +4,7 @@
 
 [Download the latest Windows release](https://github.com/rusty-win-tools/Batch/releases/latest)
 
-Rename and organize files or make resized and converted image copies. Batch is a native Windows application. It does not require a network connection, a subscription, or another Rusty app.
+Rename and organize files, correct camera timestamps or make resized and converted image copies. Batch is a native Windows application. It does not require a network connection, a subscription, or another Rusty app.
 
 ## Make a batch
 
@@ -13,6 +13,16 @@ Rename and organize files or make resized and converted image copies. Batch is a
 3. **Organize** puts files in a subfolder of each original folder, by current extension, type, modified month (UTC), or a custom name. Stack organization rules for nested folders. Moving a conversion rule above an extension rule changes the folder used.
 4. **Resize** fits inside a box without enlargement by default. Uncheck **Fit inside** for an exact size that may stretch the image. **Convert** sets the output format. Select a row to check dimensions. Image rules always create a new file; if needed, Batch adds ` - copy` to keep the original intact. Only the last selected format is encoded.
 5. Compare **Before** and **After**. Hover for full paths and errors, or right-click to copy a path. Resolve all blocked rows. **Review** summarizes the changes before you confirm. **Stop** finishes the current file and leaves completed changes recorded.
+
+## Correct a camera clock
+
+1. Pick the **Camera clock** recipe before adding photos, or use **+ Add rule → Camera clock** on an existing list. Use one batch per camera/clock error. The recipe writes JPEG copies in a `Corrected` subfolder. A clock rule alone adds ` - corrected` when the name and folder would be unchanged.
+2. Set an **Offset** in days, hours, minutes and seconds. Choose **Earlier** for a camera that ran fast, **Later** for one that ran slow. Or select **Time pair** and enter what the camera showed and the correct local time (`YYYY-MM-DD HH:MM:SS`). **Use selected** takes either value from the selected photo's original capture time; remove a reference-only photo from the list before applying. The shift is *correct minus camera*, including date rollover. Zero makes no copies.
+3. Check each before/after capture time, select a row for its target and **All dates**, and review the signed shift and skipped count before confirming. Unsupported files are skipped in full, even with rename rules. Resolve blocked files, collisions or incompatible rules first. **Undo history** removes verified unchanged copies; it never rewrites the original.
+
+Batch reads the actual JPEG APP1 EXIF block (little- or big-endian TIFF). It shifts `DateTimeOriginal` and each present `DateTimeDigitized` and `DateTime` by the same interval, preserving their relative times. Only the 19 date/time bytes in each field are patched in a staged copy. No image re-encoding, filesystem clock adjustment, DST calculation or time-zone conversion. Subseconds, offset tags, GPS, thumbnail, XMP and other metadata remain unchanged, including any private information. Another app may display a different date source.
+
+Use `.jpg`, `.jpeg` or `.jpe` files with one pre-scan EXIF block, complete fixed-width ASCII dates and a valid `DateTimeOriginal`. Missing capture dates, invalid related dates, out-of-range results, ambiguous or overlapping fields, unsupported TIFF layouts (including strips/tiles), oversized headers and incomplete JPEG markers are skipped rather than guessed. The reader bounds the header to 16 MiB and 1,024 segments and does not decode or validate the compressed picture. RAW, HEIC and sidecars are not modified. Do not combine a clock correction with **Resize**, **Convert** or a second clock rule.
 
 ## Safety and undo
 
@@ -33,13 +43,13 @@ Rename and organize files or make resized and converted image copies. Batch is a
 
 ## Limits and privacy
 
-Up to 5,000 files and 32 rules. Use drive-letter paths up to 259 UTF-16 units, without junctions, symbolic links or other reparse points. The image engine handles PNG, JPEG, BMP and WebP, up to 40 megapixels and 16,384 pixels per side. Outputs are static images. Metadata, profiles, animation and transparency may be lost depending on the codec. JPEG is lossy (quality 92); WebP output is lossless.
+Up to 5,000 files and 32 rules. Use drive-letter paths up to 259 UTF-16 units, without junctions, symbolic links or other reparse points. **Resize** and **Convert** handle PNG, JPEG, BMP and WebP, up to 40 megapixels and 16,384 pixels per side. Their outputs are static images. Metadata, profiles, animation and transparency may be lost depending on the codec. JPEG conversion is lossy (quality 92); WebP output is lossless. Clock correction uses a separate byte-preserving copy path.
 
 All processing is local. `%LOCALAPPDATA%\Batch` holds appearance preferences, the running-instance lock and undo records with paths, file metadata and digests, not image backups. Image copies are staged in the output folder. No telemetry or uploads.
 
 ## Build
 
-Use current stable Rust (MSVC), Visual Studio C++ build tools and the Windows SDK on Windows. The app includes its own `pulse_ui` based on eframe/egui. File pickers use `rfd`; `image` handles codecs; Windows file APIs, `tempfile`, `sha2` and Serde support safe moves and undo.
+Use current stable Rust (MSVC), Visual Studio C++ build tools and the Windows SDK on Windows. The app includes its own `pulse_ui` based on eframe/egui. File pickers use `rfd`; `image` handles codecs and `time` handles camera-clock arithmetic; Windows file APIs, `tempfile`, `sha2` and Serde support safe moves and undo.
 
 ```powershell
 cargo test --locked

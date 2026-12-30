@@ -1,4 +1,5 @@
 use crate::{
+    clock::{self, Clock},
     history::{self, Report, Run},
     plan::{self, Format, Group, Row, Rule, Step},
 };
@@ -291,7 +292,12 @@ impl Batch {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
                 let previous = self.steps.clone();
-                rules(ui, t, &mut self.steps);
+                let capture = self
+                    .rows
+                    .get(self.selected)
+                    .and_then(|row| row.clock.as_ref())
+                    .map(|edit| edit.capture().before.as_str());
+                rules(ui, t, &mut self.steps, capture);
                 if previous != self.steps {
                     self.dirty();
                 }
@@ -319,12 +325,20 @@ impl Batch {
             t,
             "\u{e8b7}",
             "Drop files or folders",
-            "Build a rule list, then compare the before and after names. Nothing changes until you confirm.",
+            "Build a rule list and compare the preview. Nothing changes until you confirm.",
         );
         p::panel(ui, t, |ui| {
             ui.label(p::section("Start with a recipe"));
             ui.label(p::small(t, "Choose a recipe to replace the current rules."));
             for (name, description, steps) in [
+                (
+                    "Camera clock",
+                    "Correct JPEG capture dates  ·  Copies in Corrected",
+                    vec![
+                        Rule::Clock(Clock::default()),
+                        Rule::Organize(Group::Folder("Corrected".into())),
+                    ],
+                ),
                 (
                     "Web images",
                     "Fit to 1600 px  ·  WebP  ·  Export folder",
@@ -364,6 +378,11 @@ impl Batch {
     fn preview(&mut self, ui: &mut Ui) {
         let t = self.shell.t;
         let conflicts = self.rows.iter().filter(|r| r.issue.is_some()).count();
+        let skipped = self.rows.iter().filter(|r| r.skipped.is_some()).count();
+        let clock = self
+            .steps
+            .iter()
+            .any(|s| s.enabled && matches!(s.rule, Rule::Clock(_)));
         let mut action = None;
         let ready = self.ready();
         ui.horizontal(|ui| {
@@ -377,6 +396,8 @@ impl Batch {
                 }
                 if conflicts > 0 {
                     ui.colored_label(t.danger, format!("{conflicts} blocked"));
+                } else if skipped > 0 {
+                    ui.colored_label(t.warning, format!("{skipped} skipped"));
                 } else {
                     p::badge(ui, t, &format!("{} files", self.files.len()));
                 }
@@ -395,73 +416,119 @@ impl Batch {
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 3.;
-            p::row(ui, t, &cells("Before", "After", "Action"), true, false);
+            if clock {
+                ui.label(p::small(t, "Capture time   ·   camera → corrected copy"));
+            } else {
+                p::row(ui, t, &cells("Before", "After", "Action"), true, false);
+            }
             let height = (ui.available_height() - 156.).max(66.);
             ScrollArea::vertical()
-                .id_salt("preview")
+                .id_salt(("preview", clock))
                 .max_height(height)
                 .auto_shrink([false, false])
-                .show_rows(ui, p::ROW, self.rows.len(), |ui, range| {
-                    for i in range {
-                        let row = &self.rows[i];
-                        let status = if row.issue.is_some() {
-                            "Blocked"
-                        } else if row.image.is_some() {
-                            "Copy"
-                        } else if !row.changed() {
-                            "Skip"
-                        } else if row.target.parent() != row.source.parent() {
-                            "Move"
-                        } else {
-                            "Rename"
-                        };
-                        let mut color = t;
-                        if row.issue.is_some() {
-                            color.ink = t.danger;
+                .show_rows(
+                    ui,
+                    if clock { 62. } else { p::ROW },
+                    self.rows.len(),
+                    |ui, range| {
+                        for i in range {
+                            let row = &self.rows[i];
+                            let status = if row.issue.is_some() {
+                                "Blocked"
+                            } else if row.skipped.is_some() {
+                                "Skipped"
+                            } else if row.is_copy() {
+                                "Copy"
+                            } else if !row.changed() {
+                                "Skip"
+                            } else if row.target.parent() != row.source.parent() {
+                                "Move"
+                            } else {
+                                "Rename"
+                            };
+                            let mut color = t;
+                            if row.issue.is_some() {
+                                color.ink = t.danger;
+                            } else if row.skipped.is_some() {
+                                color.ink = t.warning;
+                            }
+                            let before = row.name();
+                            let after = row.relative();
+                            let reason = row.issue.as_deref().or(row.skipped.as_deref());
+                            let response = if clock {
+                                let detail = match (&row.clock, reason) {
+                                    (Some(edit), Some(reason)) => {
+                                        format!("{}  ·  {reason}", edit.capture().before)
+                                    }
+                                    (Some(edit), None) => {
+                                        let capture = edit.capture();
+                                        format!("{}  →  {}", capture.before, capture.after)
+                                    }
+                                    (None, reason) => reason.unwrap_or("Reading EXIF…").to_owned(),
+                                };
+                                p::item(
+                                    ui,
+                                    color,
+                                    &format!("{before}   ·   {status}"),
+                                    &detail,
+                                    self.selected == i,
+                                )
+                            } else {
+                                p::row(
+                                    ui,
+                                    color,
+                                    &cells(&before, &after, status),
+                                    false,
+                                    self.selected == i,
+                                )
+                            }
+                            .on_hover_text(format!(
+                                "{}\n{}\n{}\n{}",
+                                row.source.display(),
+                                row.target.display(),
+                                reason.unwrap_or("Right-click for actions"),
+                                row.clock
+                                    .as_ref()
+                                    .map(clock::Edit::details)
+                                    .unwrap_or_default(),
+                            ));
+                            if response.clicked() || response.secondary_clicked() {
+                                self.selected = i;
+                            }
+                            response.context_menu(|ui| {
+                                if ui.button("Copy original path").clicked() {
+                                    ui.ctx().copy_text(row.source.display().to_string());
+                                    ui.close();
+                                }
+                                if ui.button("Copy output path").clicked() {
+                                    ui.ctx().copy_text(row.target.display().to_string());
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(ready, Button::new("Remove from list"))
+                                    .clicked()
+                                {
+                                    action = Some((i, Edit::Remove));
+                                    ui.close();
+                                }
+                            });
                         }
-                        let before = row.name();
-                        let after = row.relative();
-                        let response = p::row(
-                            ui,
-                            color,
-                            &cells(&before, &after, status),
-                            false,
-                            self.selected == i,
-                        )
-                        .on_hover_text(format!(
-                            "{}\n{}\n{}",
-                            row.source.display(),
-                            row.target.display(),
-                            row.issue.as_deref().unwrap_or("Right-click for actions")
-                        ));
-                        if response.clicked() || response.secondary_clicked() {
-                            self.selected = i;
-                        }
-                        response.context_menu(|ui| {
-                            if ui.button("Copy original path").clicked() {
-                                ui.ctx().copy_text(row.source.display().to_string());
-                                ui.close();
-                            }
-                            if ui.button("Copy output path").clicked() {
-                                ui.ctx().copy_text(row.target.display().to_string());
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(ready, Button::new("Remove from list"))
-                                .clicked()
-                            {
-                                action = Some((i, Edit::Remove));
-                                ui.close();
-                            }
-                        });
-                    }
-                });
+                    },
+                );
         });
         if let Some(row) = self.rows.get(self.selected) {
             p::panel(ui, t, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.;
                 ui.horizontal(|ui| {
                     ui.label(p::section(format!("File {}", self.selected + 1)));
+                    if let Some(edit) = &row.clock {
+                        ui.menu_button("All dates", |ui| {
+                            ui.set_max_width(420.);
+                            for change in &edit.changes {
+                                ui.label(change.description());
+                            }
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(ready, |ui| {
                             if let Some(edit) = controls(ui, self.selected, self.rows.len()) {
@@ -470,9 +537,16 @@ impl Batch {
                         });
                     });
                 });
-                let description = match (&row.issue, &row.image) {
-                    (Some(issue), _) => RichText::new(issue).color(t.danger),
-                    (_, Some(image)) => {
+                let description = match (&row.issue, &row.skipped, &row.clock, &row.image) {
+                    (Some(issue), ..) => RichText::new(issue).color(t.danger),
+                    (_, Some(reason), ..) => RichText::new(reason).color(t.warning),
+                    (_, _, Some(edit), _) => RichText::new(format!(
+                        "{} EXIF date(s)   ·   {}   ·   JPEG copy",
+                        edit.changes.len(),
+                        clock::describe(edit.offset)
+                    ))
+                    .color(t.accent),
+                    (_, _, _, Some(image)) => {
                         let (w, h) = image.before;
                         let (x, y) = image.after();
                         RichText::new(format!(
@@ -581,11 +655,33 @@ impl Batch {
             if p::dialog(ctx, t, command.label(), |ui| {
                 match command {
                     Command::Apply => {
-                        let copies = self.rows.iter().filter(|r| r.image.is_some()).count();
-                        let moves = self.rows.iter().filter(|r| r.changed()).count() - copies;
-                        ui.label(format!(
-                            "Rename or move {moves} files and create {copies} image copies?"
-                        ));
+                        let copies = self
+                            .rows
+                            .iter()
+                            .filter(|r| r.changed() && r.is_copy())
+                            .count();
+                        if let Some(edit) = self
+                            .rows
+                            .iter()
+                            .filter(|r| r.changed())
+                            .find_map(|r| r.clock.as_ref())
+                        {
+                            let skipped = self.rows.iter().filter(|r| r.skipped.is_some()).count();
+                            ui.label(format!(
+                                "Create {copies} corrected JPEG copies? {skipped} skipped."
+                            ));
+                            ui.label(format!("Apply {} to DateTimeOriginal and each present DateTimeDigitized and DateTime. No pixel re-encoding or time-zone conversion.", clock::describe(edit.offset)));
+                            let sample = edit.capture();
+                            ui.label(p::small(
+                                t,
+                                format!("First capture: {} → {}", sample.before, sample.after),
+                            ));
+                        } else {
+                            let moves = self.rows.iter().filter(|r| r.changed()).count() - copies;
+                            ui.label(format!(
+                                "Rename or move {moves} files and create {copies} image copies?"
+                            ));
+                        }
                         ui.label("Image originals stay in place. Files are never overwritten. Successful changes are recorded individually for undo.");
                     }
                     Command::Undo => {
@@ -774,16 +870,18 @@ fn rule_name(rule: &Rule) -> &'static str {
         Rule::Resize { .. } => "Resize",
         Rule::Convert(_) => "Convert",
         Rule::Organize(_) => "Organize",
+        Rule::Clock(_) => "Camera clock",
     }
 }
 
-fn rules(ui: &mut Ui, t: Palette, steps: &mut Vec<Step>) {
+fn rules(ui: &mut Ui, t: Palette, steps: &mut Vec<Step>, capture: Option<&str>) {
     ui.horizontal(|ui| {
         ui.label(p::section("Rules"));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_enabled_ui(steps.len() < plan::MAX_RULES, |ui| {
                 ui.menu_button("+ Add rule", |ui| {
                     for rule in [
+                        Rule::Clock(Clock::default()),
                         affix(),
                         Rule::Replace {
                             find: String::new(),
@@ -837,7 +935,7 @@ fn rules(ui: &mut Ui, t: Palette, steps: &mut Vec<Step>) {
                             });
                         });
                         if step.enabled {
-                            edit_rule(ui, t, &mut step.rule);
+                            edit_rule(ui, t, &mut step.rule, capture);
                         }
                     });
                 });
@@ -857,8 +955,68 @@ fn field(ui: &mut Ui, value: &mut String, hint: &str) {
     );
 }
 
-fn edit_rule(ui: &mut Ui, t: Palette, rule: &mut Rule) {
+fn edit_clock(ui: &mut Ui, t: Palette, clock: &mut Clock, capture: Option<&str>) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut clock.pair, false, "Offset");
+        ui.selectable_value(&mut clock.pair, true, "Time pair");
+    });
+    if clock.pair {
+        for (label, value) in [
+            ("Camera showed", &mut clock.recorded),
+            ("Correct time", &mut clock.actual),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                if ui
+                    .add_enabled(capture.is_some(), Button::new("Use selected").small())
+                    .on_hover_text("Read the selected row’s DateTimeOriginal")
+                    .clicked()
+                    && let Some(time) = capture
+                {
+                    *value = time.to_owned();
+                }
+            });
+            field(ui, value, "YYYY-MM-DD HH:MM:SS");
+        }
+        ui.label(p::small(
+            t,
+            "Correct minus camera. Remove any reference-only photo from the list.",
+        ));
+    } else {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut clock.earlier, false, "Later  +");
+            ui.selectable_value(&mut clock.earlier, true, "Earlier  −");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                DragValue::new(&mut clock.days)
+                    .range(0..=3_652_058)
+                    .suffix(" d"),
+            );
+            ui.add(DragValue::new(&mut clock.hours).range(0..=23).suffix(" h"));
+            ui.add(
+                DragValue::new(&mut clock.minutes)
+                    .range(0..=59)
+                    .suffix(" m"),
+            );
+            ui.add(
+                DragValue::new(&mut clock.seconds)
+                    .range(0..=59)
+                    .suffix(" s"),
+            );
+        });
+    }
+    match clock.offset() {
+        Ok(0) => ui.colored_label(t.warning, "Set a correction to make copies."),
+        Ok(seconds) => ui.colored_label(t.accent, clock::describe(seconds)),
+        Err(e) => ui.colored_label(t.warning, format!("{e:#}")),
+    };
+    ui.label(p::small(t, "JPEG copies only. Shifts capture and related EXIF dates, not time zones. Unsafe or missing dates are skipped."));
+}
+
+fn edit_rule(ui: &mut Ui, t: Palette, rule: &mut Rule, capture: Option<&str>) {
     match rule {
+        Rule::Clock(clock) => edit_clock(ui, t, clock, capture),
         Rule::Affix { prefix, suffix } => {
             field(ui, prefix, "Prefix");
             field(ui, suffix, "Suffix before extension");

@@ -135,13 +135,17 @@ fn apply_one(row: &Row, record: &Path) -> Result<()> {
         "Destination left its source folder"
     );
     let _source_dirs = win::directories(parent, false)?;
-    let source = win::open(&row.source, row.image.is_none())?;
+    let source = win::open(&row.source, !row.is_copy())?;
     let original = win::stamp(&source)?;
     ensure!(Some(original) == row.stamp, "File changed since preview");
     let _target_dirs = win::directories(dest, true)?;
-    let staged = if let Some(edit) = &row.image {
+    let staged = if row.is_copy() {
         let mut temp = NamedTempFile::new_in(dest)?;
-        edit.render(&source, temp.as_file_mut())?;
+        if let Some(edit) = &row.clock {
+            edit.render(&source, temp.as_file_mut())?;
+        } else if let Some(edit) = &row.image {
+            edit.render(&source, temp.as_file_mut())?;
+        }
         temp.as_file().sync_all()?;
         Some(temp.into_temp_path())
     } else {

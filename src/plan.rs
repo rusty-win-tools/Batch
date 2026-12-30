@@ -1,4 +1,7 @@
-use crate::win::{self, Stamp};
+use crate::{
+    clock::{self, Clock},
+    win::{self, Stamp},
+};
 use anyhow::{Context, Result, bail, ensure};
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType,
@@ -78,6 +81,7 @@ pub enum Rule {
         fit: bool,
     },
     Convert(Format),
+    Clock(Clock),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,12 +211,18 @@ pub struct Row {
     pub target: PathBuf,
     pub stamp: Option<Stamp>,
     pub image: Option<ImageEdit>,
+    pub clock: Option<clock::Edit>,
+    pub skipped: Option<String>,
     pub issue: Option<String>,
 }
 
 impl Row {
     pub fn changed(&self) -> bool {
-        self.issue.is_none() && self.source != self.target
+        self.issue.is_none() && self.skipped.is_none() && self.source != self.target
+    }
+
+    pub fn is_copy(&self) -> bool {
+        self.image.is_some() || self.clock.is_some()
     }
 
     pub fn name(&self) -> String {
@@ -301,8 +311,39 @@ fn prepare(row: &mut Row, steps: &[Step], index: usize) -> Result<()> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    let mut clocks = steps.iter().filter_map(|s| match &s.rule {
+        Rule::Clock(clock) if s.enabled => Some(clock),
+        _ => None,
+    });
+    if let Some(clock) = clocks.next() {
+        ensure!(clocks.next().is_none(), "Use only one camera clock rule");
+        ensure!(
+            !steps
+                .iter()
+                .any(|s| s.enabled && matches!(s.rule, Rule::Resize { .. } | Rule::Convert(_))),
+            "Camera clock copies cannot be resized or transcoded. Disable Resize and Convert."
+        );
+        // An unsupported photo must not accidentally fall back to a rename.
+        if !matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe") {
+            row.skipped = Some("Not a .jpg, .jpeg or .jpe file".into());
+            return Ok(());
+        }
+        let offset = clock.offset();
+        match clock::Edit::read(&file, offset.as_ref().copied().unwrap_or(0)) {
+            Ok(edit) => row.clock = Some(edit),
+            Err(e) => {
+                row.skipped = Some(format!("{e:#}"));
+                return Ok(());
+            }
+        }
+        if offset? == 0 {
+            row.skipped = Some("Set a non-zero camera correction".into());
+            return Ok(());
+        }
+    }
     for step in steps.iter().filter(|s| s.enabled) {
         match &step.rule {
+            Rule::Clock(_) => {}
             Rule::Affix { prefix, suffix } => stem = format!("{prefix}{stem}{suffix}"),
             Rule::Replace { find, with } => {
                 ensure!(!find.is_empty(), "Enter text to find");
@@ -373,8 +414,13 @@ fn prepare(row: &mut Row, steps: &[Step], index: usize) -> Result<()> {
     let name = format!("{stem}{suffix}");
     win::check_name(&name)?;
     row.target = parent.join(name);
-    if row.image.is_some() && key(&row.target) == key(path) {
-        row.target = parent.join(format!("{stem} - copy{suffix}"));
+    if row.is_copy() && key(&row.target) == key(path) {
+        let label = if row.clock.is_some() {
+            "corrected"
+        } else {
+            "copy"
+        };
+        row.target = parent.join(format!("{stem} - {label}{suffix}"));
     }
     win::check_path(&row.target)
 }
@@ -390,6 +436,8 @@ pub fn preview(files: &[PathBuf], steps: &[Step]) -> Vec<Row> {
             target: source.clone(),
             stamp: None,
             image: None,
+            clock: None,
+            skipped: None,
             issue: None,
         };
         if let Err(e) = prepare(&mut row, steps, index) {
