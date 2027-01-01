@@ -13,8 +13,14 @@ public sealed partial class MainWindow
 {
     private readonly List<(ScrollViewer Body, StackPanel Status, ProgressBar Bar, TextBlock Label, Button Stop)> batchPages = [];
     private readonly List<string> files = [];
-    private readonly ListView fileList = new() { MaxHeight = 185 };
+    private readonly BatchTable fileTable = new();
+    private ListView fileList => fileTable.Rows;
     private readonly TextBlock fileCount = new();
+    private readonly Border filesEmpty = new();
+    private readonly StackPanel queue = new() { Spacing = 8 };
+    private readonly TextBlock ruleCount = new();
+    private readonly ScrollViewer ruleScroll = new() { MaxHeight = 350, HorizontalScrollMode = ScrollMode.Disabled };
+    private Button? previewChanges;
     private readonly CheckBox live = new() { Content = "Live dry run for these files", IsEnabled = false };
     private readonly TextBlock liveStatus = Wrap("");
     private readonly TextBlock liveDetail = Wrap("");
@@ -25,23 +31,33 @@ public sealed partial class MainWindow
     private string? SelectedFile => fileList.SelectedIndex >= 0 && fileList.SelectedIndex < files.Count
         ? files[fileList.SelectedIndex] : null;
     private readonly StackPanel review = new() { Spacing = 10, Visibility = Visibility.Collapsed };
-    private readonly TextBlock reviewEmpty = Wrap("Choose files and preview your rules from the batch editor.");
-    private readonly TextBlock summary = Wrap("");
+    private readonly Border reviewEmpty = new();
+    private readonly Border reviewCounts = new();
+    private readonly TextBlock reviewNotice = Wrap("");
+    private string summary = "";
     private readonly StackPanel applyActions = new();
-    private readonly ListView rowList = new() { Height = 300 };
+    private readonly BatchTable reviewTable = new();
+    private ListView rowList => reviewTable.Rows;
+    private readonly StackPanel rowInspector = new() { Spacing = 8 };
+    private readonly Border noMatches = new();
+    private readonly Button previous = new() { Content = "Previous" };
+    private readonly Button next = new() { Content = "Next" };
     private readonly TextBlock rowDetails = Wrap("");
     private readonly ComboBox filter = new() { Items = { "All rows", "Changes", "Blocked", "Skipped or unchanged" }, SelectedIndex = 0 };
     private readonly TextBox search = new() { PlaceholderText = "Filter original and output paths or errors" };
     private readonly TextBlock range = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly ComboBox runs = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly TextBlock historyEmpty = Wrap("");
+    private readonly Border historyEmpty = new();
+    private readonly StackPanel runPicker = new() { Spacing = 8 };
     private readonly StackPanel runDetails = new() { Spacing = 8, Visibility = Visibility.Collapsed };
-    private readonly ListView records = new() { Height = 232 };
+    private readonly BatchTable undoTable = new();
+    private ListView records => undoTable.Rows;
     private readonly TextBlock recordDetail = Wrap("");
     private readonly TextBlock undoWarning = Wrap("");
     private readonly StackPanel report = new() { Spacing = 8, Visibility = Visibility.Collapsed };
     private readonly TextBlock completed = Wrap("");
-    private readonly ListView outcomes = new() { MaxHeight = 224 };
+    private readonly BatchTable resultTable = new();
+    private ListView outcomes => resultTable.Rows;
     private readonly CheckBox incompleteOnly = new() { Content = "Failed or not started only" };
     private readonly TextBlock outcomeDetails = Wrap("");
     private readonly StackPanel retryActions = new() { Spacing = 4 };
@@ -63,31 +79,18 @@ public sealed partial class MainWindow
     {
         var hint = Caption(text);
         hint.TextWrapping = TextWrapping.Wrap;
+        hint.TextTrimming = TextTrimming.None;
         return hint;
-    }
-
-    private static StackPanel BatchTools(params FrameworkElement[] actions)
-    {
-        var bar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var item in actions) bar.Children.Add(item);
-        return bar;
-    }
-
-    private static Grid BatchColumns(FrameworkElement left, FrameworkElement right)
-    {
-        var grid = new Grid { ColumnSpacing = 12 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition());
-        grid.ColumnDefinitions.Add(new ColumnDefinition());
-        Grid.SetColumn(right, 1);
-        grid.Children.Add(left);
-        grid.Children.Add(right);
-        return grid;
     }
 
     private static Grid BatchPair(FrameworkElement left, FrameworkElement right)
     {
-        var grid = BatchColumns(left, right);
-        grid.ColumnDefinitions[1].Width = GridLength.Auto;
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(right, 1);
+        grid.Children.Add(left);
+        grid.Children.Add(right);
         return grid;
     }
 
@@ -96,9 +99,25 @@ public sealed partial class MainWindow
 
     private Grid BatchPage(params FrameworkElement[] content)
     {
-        var body = new StackPanel { Spacing = 12 };
+        var body = new StackPanel { Spacing = 12, Padding = new(0, 0, 6, 4) };
         foreach (var item in content) body.Children.Add(item);
         var scroll = new ScrollViewer { Content = body, HorizontalScrollMode = ScrollMode.Disabled };
+        var index = batchPages.Count;
+        scroll.SizeChanged += (_, args) =>
+        {
+            var height = args.NewSize.Height;
+            if (index == 0)
+            {
+                fileList.MaxHeight = Math.Clamp(height - 300, 180, 690);
+                ruleScroll.MaxHeight = Math.Clamp(height - 240, 225, 820);
+            }
+            else if (index == 1) rowList.MaxHeight = Math.Clamp(height - 325, 185, 740);
+            else
+            {
+                records.MaxHeight = Math.Clamp(height - 295, 175, 580);
+                outcomes.MaxHeight = Math.Clamp(height * .35, 150, 400);
+            }
+        };
         var bar = new ProgressBar();
         var label = Caption("");
         label.VerticalAlignment = VerticalAlignment.Center;
@@ -161,6 +180,9 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(runs, "Recorded batches");
         AutomationProperties.SetName(records, "Planned undo actions");
         AutomationProperties.SetName(outcomes, "Individual results of the last operation");
+        reviewTable.SetTitles("Before", "After", "Action");
+        resultTable.SetTitles("Source", "Related path", "Result");
+        undoTable.SetTitles("Current path", "Original path", "Undo action");
         fileList.SelectionChanged += (_, _) => ShowLiveDetail();
         live.Click += (_, _) => InvalidateBatch();
         liveTimer.Tick += async (_, _) =>
@@ -285,13 +307,15 @@ public sealed partial class MainWindow
     {
         draftVersion++;
         liveTimer.Stop();
-        liveStatus.Text = liveDetail.Text = "";
+        var enabled = rules.Count(rule => rule.Enabled.IsChecked == true);
+        ruleCount.Text = rules.Count == 0 ? "Rules" : $"Rules · {enabled:N0} of {rules.Count:N0} enabled";
+        if (previewChanges != null) previewChanges.IsEnabled = files.Count > 0 && enabled > 0;
+        liveStatus.Text = "";
+        liveStatus.Visibility = ShowIf(live.IsChecked == true);
         if (liveRows.Length > 0)
         {
             liveRows = [];
-            int selected = fileList.SelectedIndex;
-            fileList.ItemsSource = files.ToArray();
-            fileList.SelectedIndex = Math.Min(selected, files.Count - 1);
+            ShowQueue(fileList.SelectedIndex);
         }
         if (live.IsChecked == true && files.Count > 0)
         {
@@ -300,8 +324,8 @@ public sealed partial class MainWindow
         }
         previewId = 0;
         rows = visibleRows = [];
-        rowList.Items.Clear();
-        review.Visibility = Visibility.Collapsed;
+        rowList.ItemsSource = null;
+        review.Visibility = applyActions.Visibility = Visibility.Collapsed;
         reviewEmpty.Visibility = Visibility.Visible;
     }
 
@@ -336,8 +360,8 @@ public sealed partial class MainWindow
         liveRows = plan.GetProperty("rows").EnumerateArray().ToArray();
         liveStatus.Text = BatchCounts(plan);
         if (plan.GetProperty("correction").GetString() is string correction) liveStatus.Text += $"\nCamera clock: {correction}";
-        fileList.ItemsSource = liveRows.Select(row =>
-            $"{row.GetProperty("before").GetString()}  →  {row.GetProperty("after").GetString()}  ·  {row.GetProperty("action").GetString()}").ToArray();
+        fileTable.SetTitles("Before", "After", "Action");
+        fileList.ItemsSource = liveRows.Select(row => Comparison(row, false)).ToArray();
         fileList.SelectedIndex = selected;
         if (selected >= 0) fileList.ScrollIntoView(fileList.SelectedItem);
         ShowLiveDetail();
@@ -346,20 +370,32 @@ public sealed partial class MainWindow
     private void ShowLiveDetail()
     {
         int index = fileList.SelectedIndex;
-        if (index < 0 || index >= liveRows.Length) { liveDetail.Text = ""; return; }
+        if (index < 0 || index >= liveRows.Length) { liveDetail.Text = SelectedFile ?? ""; return; }
         var row = liveRows[index];
         liveDetail.Text = $"{row.GetProperty("source").GetString()}\n→ {row.GetProperty("target").GetString()}";
         if (row.GetProperty("details").GetString() is { Length: > 0 } detail) liveDetail.Text += $"\n{detail}";
+    }
+
+    private void ShowQueue(int selected)
+    {
+        fileTable.SetTitles("File", "Folder", "Order", true);
+        fileList.ItemsSource = files.Select((path, i) => new BatchLine(Path.GetFileName(path),
+            Path.GetDirectoryName(path) ?? "", $"{i + 1:N0}", $"{i + 1:N0}. {path}", Numeric: true)).ToArray();
+        fileList.SelectedIndex = Math.Min(files.Count - 1, selected);
+        if (fileList.SelectedIndex >= 0) fileList.ScrollIntoView(fileList.SelectedItem);
+        ShowLiveDetail();
     }
 
     private void RefreshFiles(int selected)
     {
         live.IsEnabled = files.Count > 0;
         if (files.Count == 0) live.IsChecked = false;
+        liveRows = [];
         InvalidateBatch();
-        fileList.ItemsSource = files.ToArray();
-        fileList.SelectedIndex = Math.Min(files.Count - 1, selected);
-        fileCount.Text = files.Count == 0 ? "Drop files or folders here. Only direct files in folders are added." : $"{files.Count:N0} files in processing order";
+        ShowQueue(selected);
+        fileCount.Text = files.Count == 0 ? "Files" : $"Files · {files.Count:N0}";
+        filesEmpty.Visibility = ShowIf(files.Count == 0);
+        queue.Visibility = ShowIf(files.Count > 0);
     }
 
     private Task AddInputs(string[] inputs) => BatchTask("Checking selected paths…", async () =>
@@ -403,24 +439,31 @@ public sealed partial class MainWindow
 
     private Grid EditorPage()
     {
-        var fileTools = BatchTools(ActionButton("Add files", AddFiles, true), ActionButton("Add folders", AddFolders), ActionButton("Clear list", async () =>
+        var fileTools = RustyUi.Toolbar(ActionButton("Add files", AddFiles, true), ActionButton("Add folders", AddFolders));
+        var clear = ActionButton("Clear list", async () =>
         {
             if (files.Count == 0 || !await ConfirmAsync("Clear the file list?", "The rules stay in place. No files will be deleted.", "Clear")) return;
             files.Clear();
             RefreshFiles(0);
-        }));
+        });
+        fileCount.Style = ruleCount.Style = StyleFor("SectionTitle");
+        filesEmpty.Child = RustyUi.Empty("\uE8B7", "Drop files or folders here",
+            "Only files directly inside each folder are added. The list order determines numbering.");
+        var up = IconButton("\uE70E", "Move selected file up");
+        var down = IconButton("\uE70D", "Move selected file down");
+        up.Click += (_, _) => EditFile(-1);
+        down.Click += (_, _) => EditFile(1);
+        queue.Children.Add(live);
+        queue.Children.Add(liveStatus);
+        queue.Children.Add(fileTable);
+        queue.Children.Add(RustyUi.Toolbar(up, down, LocalButton("Remove", () => EditFile(0)),
+            ActionButton("Copy path", () => CopyBatchText(SelectedFile ?? "")), clear));
+        queue.Children.Add(RustyUi.Inset(liveDetail));
         var filesCard = Card(new StackPanel
         {
-            Spacing = 8,
-            Children =
-            {
-                BatchPair(Heading("Files"), fileTools), BatchPair(fileCount, live), liveStatus, fileList, liveDetail,
-                BatchTools(LocalButton("Move up", () => EditFile(-1)), LocalButton("Move down", () => EditFile(1)),
-                    LocalButton("Remove", () => EditFile(0)),
-                    ActionButton("Copy path", () => CopyBatchText(SelectedFile ?? "")),
-                    ActionButton("Preview changes", PreviewBatch))
-            }
+            Spacing = 10, Children = { BatchPair(fileCount, fileTools), filesEmpty, queue }
         });
+        filesCard.VerticalAlignment = VerticalAlignment.Top;
         var recipe = new ComboBox
         {
             Items = { "Number a series", "Sort by type", "Web images", "Camera clock" },
@@ -429,17 +472,24 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(recipe, "Starting recipe");
         var kind = new ComboBox { ItemsSource = RuleNames, SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(kind, "New rule type");
+        previewChanges = ActionButton("Preview changes", PreviewBatch, true);
+        ToolTipService.SetToolTip(previewChanges, "Preview changes (Ctrl+Enter)");
         var rulesCard = Card(new StackPanel
         {
             Spacing = 8,
             Children =
             {
-                Heading("Rules"), Hint("Enabled rules run from top to bottom. Numbering follows the file list."),
+                BatchPair(ruleCount, previewChanges),
+                Hint("Enabled rules run from top to bottom. Numbering follows the file list."),
                 BatchPair(recipe, ActionButton("Use recipe", () => Recipe(recipe.SelectedIndex))),
                 BatchPair(kind, LocalButton("Add rule", () => AddRule(kind.SelectedIndex)))
             }
         });
-        return BatchPage(filesCard, rulesCard, ruleStack, ActionButton("Preview changes", PreviewBatch, true));
+        ruleStack.Padding = new(0, 0, 5, 0);
+        ruleScroll.Content = ruleStack;
+        AutomationProperties.SetName(ruleScroll, "Rules in execution order");
+        var rulePane = new StackPanel { Spacing = 10, Children = { rulesCard, ruleScroll } };
+        return BatchPage(RustyUi.Pair(filesCard, rulePane, 810, 1.05));
     }
 
     private Task PreviewBatch() => BatchTask("Checking paths, conflicts and file metadata…", async () =>
@@ -452,16 +502,24 @@ public sealed partial class MainWindow
         rows = plan.GetProperty("rows").EnumerateArray().ToArray();
         int moves = plan.GetProperty("moves").GetInt32(), copies = plan.GetProperty("copies").GetInt32();
         int blocked = plan.GetProperty("blocked").GetInt32();
-        summary.Text = BatchCounts(plan);
+        var skipped = plan.GetProperty("skipped").GetInt32();
+        var unchanged = plan.GetProperty("unchanged").GetInt32();
+        reviewCounts.Child = RustyUi.Toolbar(RustyUi.Badge($"{moves:N0} moves or renames"),
+            RustyUi.Badge($"{copies:N0} copies"), RustyUi.Badge($"{skipped:N0} skipped"),
+            RustyUi.Badge($"{unchanged:N0} unchanged"), RustyUi.Badge($"{blocked:N0} blocked"));
+        var notices = new List<string>();
         if (plan.GetProperty("correction").GetString() is string correction)
         {
             var sample = rows.First(row => row.GetProperty("action").GetString() == "Copy" && row.GetProperty("capture").ValueKind == JsonValueKind.String);
-            summary.Text += $"\nJPEG capture and related EXIF dates: {correction}. No pixel re-encoding or time-zone conversion."
-                + $"\nFirst capture: {sample.GetProperty("capture").GetString()} → {sample.GetProperty("corrected").GetString()}";
+            notices.Add($"JPEG capture and related EXIF dates: {correction}. No pixel re-encoding or time-zone conversion."
+                + $"\nFirst capture: {sample.GetProperty("capture").GetString()} → {sample.GetProperty("corrected").GetString()}");
         }
-        if (blocked > 0) summary.Text += "\nResolve every blocked row in the editor before applying.";
-        else if (moves + copies == 0) summary.Text += "\nNo files would change.";
+        if (blocked > 0) notices.Add("Resolve every blocked row in the editor before applying.");
+        else if (moves + copies == 0) notices.Add("No files would change.");
         else previewId = plan.GetProperty("id").GetUInt64();
+        reviewNotice.Text = string.Join("\n", notices);
+        reviewNotice.Visibility = ShowIf(notices.Count > 0);
+        summary = BatchCounts(plan) + (notices.Count == 0 ? "" : $"\n{reviewNotice.Text}");
         applyActions.Visibility = ShowIf(previewId != 0);
         search.Text = "";
         filter.SelectedIndex = blocked > 0 ? 2 : 0;
@@ -492,39 +550,40 @@ public sealed partial class MainWindow
         ShowRows();
     }
 
+    private BatchLine Comparison(JsonElement row, bool editable)
+    {
+        var before = row.GetProperty("before").GetString() ?? "";
+        var after = row.GetProperty("after").GetString() ?? "";
+        var action = row.GetProperty("action").GetString() ?? "";
+        var source = row.GetProperty("source").GetString() ?? "";
+        var target = row.GetProperty("target").GetString() ?? "";
+        var details = row.GetProperty("details").GetString();
+        if (row.GetProperty("capture").GetString() is string capture)
+        {
+            before += $"\n{capture}";
+            after += $"\n{row.GetProperty("corrected").GetString()}";
+        }
+        MenuFlyout Commands()
+        {
+            var menu = PathMenu(source, target);
+            if (editable) menu.Items.Add(BatchMenu("Remove from list", () => EditReviewed(0, source)));
+            return menu;
+        }
+        return new BatchLine(before, after, action, $"{action}: {source}\n→ {target}\n{details}", Menu: Commands);
+    }
+
     private void ShowRows()
     {
-        rowList.Items.Clear();
         var start = page * PageSize;
-        foreach (var row in visibleRows.Skip(start).Take(PageSize))
-        {
-            var before = row.GetProperty("before").GetString() ?? "";
-            var after = row.GetProperty("after").GetString() ?? "";
-            var action = row.GetProperty("action").GetString() ?? "";
-            var source = row.GetProperty("source").GetString() ?? "";
-            var target = row.GetProperty("target").GetString() ?? "";
-            var details = row.GetProperty("details").GetString();
-            if (row.GetProperty("capture").GetString() is string capture)
-            {
-                before += $"\n{capture}";
-                after += $"\n{row.GetProperty("corrected").GetString()}";
-            }
-            var cell = BatchColumns(new TextBlock { Text = before, TextTrimming = TextTrimming.CharacterEllipsis },
-                new TextBlock { Text = after, TextTrimming = TextTrimming.CharacterEllipsis });
-            var tag = Caption(action);
-            tag.Width = 78;
-            var item = new ListViewItem
-            {
-                Content = BatchPair(cell, tag), HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                ContextFlyout = PathMenu(source, target)
-            };
-            ((MenuFlyout)item.ContextFlyout).Items.Add(BatchMenu("Remove from list", () => EditReviewed(0, source)));
-            ToolTipService.SetToolTip(item, $"{source}\n→ {target}\n{details}");
-            AutomationProperties.SetName(item, $"{before} to {after}: {action}");
-            rowList.Items.Add(item);
-        }
+        rowList.ItemsSource = visibleRows.Skip(start).Take(PageSize).Select(row => Comparison(row, true)).ToArray();
+        reviewTable.Visibility = ShowIf(visibleRows.Length > 0);
+        noMatches.Visibility = ShowIf(visibleRows.Length == 0);
+        previous.Visibility = next.Visibility = ShowIf(visibleRows.Length > PageSize);
+        previous.IsEnabled = page > 0;
+        next.IsEnabled = start + PageSize < visibleRows.Length;
         range.Text = visibleRows.Length == 0 ? "No matches" : $"{start + 1:N0}–{start + rowList.Items.Count:N0} of {visibleRows.Length:N0}";
         rowDetails.Text = "";
+        rowInspector.Visibility = ShowIf(rowList.Items.Count > 0);
         if (rowList.Items.Count > 0) rowList.SelectedIndex = 0;
     }
 
@@ -550,6 +609,9 @@ public sealed partial class MainWindow
 
     private Grid ReviewPage()
     {
+        reviewEmpty.Child = RustyUi.Empty("\uE8A1", "No changes to review",
+            "Add files and enable at least one rule in the batch editor, then preview changes with Ctrl+Enter.");
+        noMatches.Child = RustyUi.Empty("\uE721", "No matching changes", "Try another search or choose All rows.");
         filter.SelectionChanged += (_, _) => FilterRows();
         search.TextChanged += (_, _) => FilterRows();
         rowList.SelectionChanged += (_, _) =>
@@ -562,29 +624,31 @@ public sealed partial class MainWindow
             if (row.GetProperty("size") is { ValueKind: JsonValueKind.Number } size) rowDetails.Text += $"\n{size.GetUInt64():N0} bytes";
         };
         applyActions.Children.Add(ActionButton("Review and apply", ApplyBatch, true));
-        var nav = BatchTools(LocalButton("Previous", () => { if (page > 0) { page--; ShowRows(); } }),
-            LocalButton("Next", () => { if ((page + 1) * PageSize < visibleRows.Length) { page++; ShowRows(); } }));
-        var status = Label("Action");
-        status.Width = 78;
+        previous.Click += (_, _) => { if (page > 0) { page--; ShowRows(); } };
+        next.Click += (_, _) => { if ((page + 1) * PageSize < visibleRows.Length) { page++; ShowRows(); } };
+        rowInspector.Children.Add(RustyUi.Inset(rowDetails));
+        rowInspector.Children.Add(RustyUi.Toolbar(ActionButton("Move up", () => EditReviewed(-1)),
+            ActionButton("Move down", () => EditReviewed(1)), ActionButton("Remove from list", () => EditReviewed(0))));
+        review.Children.Add(reviewCounts);
+        review.Children.Add(reviewNotice);
         review.Children.Add(Card(new StackPanel
         {
             Spacing = 8,
             Children =
             {
-                BatchPair(summary, applyActions), BatchPair(filter, nav), search, range,
-                BatchPair(BatchColumns(Label("Before"), Label("After")), status), rowList, rowDetails,
-                BatchTools(ActionButton("Move up", () => EditReviewed(-1)), ActionButton("Move down", () => EditReviewed(1)),
-                    ActionButton("Remove from list", () => EditReviewed(0))),
+                BatchPair(search, filter), BatchPair(range, RustyUi.Toolbar(previous, next)),
+                reviewTable, noMatches, rowInspector,
                 Hint("Review the full paths and any image or date changes above. Filtering never changes what is applied.")
             }
         }));
-        return BatchPage(BatchTools(LocalButton("Edit batch", () => GoTo(0)), ActionButton("Refresh preview", PreviewBatch)), reviewEmpty, review);
+        return BatchPage(RustyUi.Toolbar(LocalButton("Edit batch", () => GoTo(0)),
+            ActionButton("Refresh preview", PreviewBatch), applyActions), reviewEmpty, review);
     }
 
     private async Task ApplyBatch()
     {
         if (previewId == 0) return;
-        if (!await ConfirmAsync("Apply all changes?", summary.Text +
+        if (!await ConfirmAsync("Apply all changes?", summary +
             "\n\nAll changed rows will be processed, including filtered ones. Image originals stay in place. Existing files cannot be replaced. Each change is recorded for undo, but a batch can partially complete.", "Apply changes")) return;
         var id = previewId;
         live.IsChecked = false;
@@ -643,12 +707,18 @@ public sealed partial class MainWindow
     {
         visibleOutcomes = lastResults.Where(item => incompleteOnly.IsChecked != true || item.GetProperty("state").GetString() != "Completed").ToArray();
         outcomes.ItemsSource = visibleOutcomes.Select(item =>
-            $"{item.GetProperty("state").GetString()}  ·  {item.GetProperty("source").GetString()}").ToArray();
+        {
+            var source = item.GetProperty("source").GetString() ?? "";
+            var target = item.GetProperty("target").GetString() ?? "";
+            var state = item.GetProperty("state").GetString() ?? "";
+            return new BatchLine(source, target, state, $"{state}: {source}\n{target}\n{item.GetProperty("error").GetString()}");
+        }).ToArray();
+        resultTable.Visibility = ShowIf(visibleOutcomes.Length > 0);
         outcomeDetails.Text = "";
         if (visibleOutcomes.Length > 0) outcomes.SelectedIndex = 0;
     }
 
-    private Task LoadHistory() => BatchTask("Reading this preview’s undo records…", async () =>
+    private Task LoadHistory() => BatchTask("Reading undo records…", async () =>
     {
         undoId = 0;
         runDetails.Visibility = Visibility.Collapsed;
@@ -658,8 +728,8 @@ public sealed partial class MainWindow
         var labels = data.GetProperty("runs").EnumerateArray().Select(run =>
             $"{run.GetProperty("label").GetString()}  ·  {run.GetProperty("count").GetInt32():N0} records").ToArray();
         runs.ItemsSource = labels;
-        historyEmpty.Text = labels.Length == 0 ? "No recorded changes. Completed batches appear here, including after restart."
-            : "Select a batch and inspect its records before reversing it.";
+        historyEmpty.Visibility = ShowIf(labels.Length == 0);
+        runPicker.Visibility = ShowIf(labels.Length > 0);
         if (labels.Length > 0) runs.SelectedIndex = 0;
     });
 
@@ -670,27 +740,22 @@ public sealed partial class MainWindow
         undoId = result.GetProperty("id").GetUInt64();
         runLabel = result.GetProperty("label").GetString() ?? "";
         undoRecords = result.GetProperty("records").EnumerateArray().ToArray();
-        records.Items.Clear();
         int issues = 0;
-        foreach (var record in undoRecords)
+        records.ItemsSource = undoRecords.Select(record =>
         {
             var source = record.GetProperty("source").GetString() ?? "";
             var target = record.GetProperty("target").GetString() ?? "";
             var issue = record.GetProperty("issue").GetString();
             var action = record.GetProperty("copy").GetBoolean() ? "Remove copy" : "Restore";
             if (issue != null) issues++;
-            var item = new ListViewItem
-            {
-                Content = $"{(issue != null ? "Check · " : "")}{action}  ·  {target}",
-                ContextFlyout = PathMenu(source, target)
-            };
-            ToolTipService.SetToolTip(item, $"{target}\nOriginal: {source}\n{issue}");
-            records.Items.Add(item);
-        }
+            return new BatchLine(target, source, issue != null ? $"Check · {action}" : action,
+                $"{action}: {target}\nOriginal: {source}\n{issue}", Menu: () => PathMenu(source, target));
+        }).ToArray();
         undoWarning.Text = issues == 0 ? "Locations checked. File identity and contents are verified when you confirm undo."
             : $"{issues:N0} paths need attention. Unavailable or conflicting changes cannot be undone; failed records remain available.";
         if (undoRecords.Length > 0) records.SelectedIndex = 0;
         runDetails.Visibility = Visibility.Visible;
+        runDetails.StartBringIntoView();
     });
 
     private async Task Reverse(bool forget)
@@ -727,9 +792,13 @@ public sealed partial class MainWindow
             Children =
             {
                 BatchPair(Heading("Last operation"), ActionButton("Copy errors", () => CopyBatchText(string.Join("\n", lastErrors)))),
-                completed, incompleteOnly, outcomes, outcomeDetails, retryActions
+                completed, incompleteOnly, resultTable, RustyUi.Inset(outcomeDetails), retryActions
             }
         }));
+        historyEmpty.Child = RustyUi.Empty("\uE7A7", "No recorded changes",
+            "Completed batches appear here, including after restart. Review their recorded actions before undoing them.");
+        runPicker.Children.Add(Hint("Select a batch and inspect its records before reversing it."));
+        runPicker.Children.Add(BatchPair(runs, ActionButton("Review records", ReviewUndo)));
         runs.SelectionChanged += (_, _) => { undoId = 0; runDetails.Visibility = Visibility.Collapsed; };
         records.SelectionChanged += (_, _) =>
         {
@@ -743,9 +812,9 @@ public sealed partial class MainWindow
             Spacing = 8,
             Children =
             {
-                Heading("Recorded actions"), undoWarning, records, recordDetail,
+                Heading("Recorded actions"), undoWarning, undoTable, RustyUi.Inset(recordDetail),
                 Hint("Undo newer overlapping batches first. Edited outputs and occupied originals are never overwritten."),
-                BatchTools(ActionButton("Undo batch", () => Reverse(false), true), ActionButton("Forget records", () => Reverse(true)))
+                RustyUi.Toolbar(ActionButton("Undo batch", () => Reverse(false), true), ActionButton("Forget records", () => Reverse(true)))
             }
         }));
         return BatchPage(report, Card(new StackPanel
@@ -753,8 +822,7 @@ public sealed partial class MainWindow
             Spacing = 8,
             Children =
             {
-                BatchPair(Heading("Saved batches"), ActionButton("Refresh", LoadHistory)), historyEmpty,
-                BatchPair(runs, ActionButton("Review records", ReviewUndo))
+                BatchPair(Heading("Saved batches"), ActionButton("Refresh", LoadHistory)), historyEmpty, runPicker
             }
         }), runDetails);
     }

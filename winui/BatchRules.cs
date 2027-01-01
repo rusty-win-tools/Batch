@@ -1,11 +1,12 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace RustyPreview;
 
 public sealed partial class MainWindow
 {
-    private sealed record BatchRule(Border View, CheckBox Enabled, Func<object> Read);
+    private sealed record BatchRule(Border View, CheckBox Enabled, Func<object> Read, Button Earlier, Button Later, Button Remove);
     private readonly List<BatchRule> rules = [];
     private readonly StackPanel ruleStack = new() { Spacing = 8 };
     private static readonly string[] RuleNames =
@@ -45,7 +46,12 @@ public sealed partial class MainWindow
 
     private CheckBox RuleCheck(string label)
     {
-        var check = new CheckBox { Content = label, IsChecked = true };
+        var check = new CheckBox
+        {
+            Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap },
+            MinWidth = 0, IsChecked = true
+        };
+        AutomationProperties.SetName(check, label);
         check.Checked += (_, _) => InvalidateBatch();
         check.Unchecked += (_, _) => InvalidateBatch();
         return check;
@@ -61,19 +67,25 @@ public sealed partial class MainWindow
         var seconds = RuleNumber("Seconds", 0, 0, 59);
         var offset = new StackPanel
         {
-            Spacing = 6, Children = { direction, BatchColumns(days, hours), BatchColumns(minutes, seconds) }
+            Spacing = 6, Children = { direction, RustyUi.Tiles(new[] { days, hours, minutes, seconds }, 142, 4) }
         };
         var camera = RuleText("Camera showed");
         var correct = RuleText("Correct local time");
-        Button FromPhoto(TextBox box) => ActionButton("Use selected", async () =>
+        Button FromPhoto(TextBox box)
         {
-            if (SelectedFile is not string path) { Notify("Select a JPEG with a capture date in Files or Review."); return; }
-            await BatchTask("Reading the selected photo’s capture time…", async () =>
+            var read = ActionButton("Use selected", async () =>
             {
-                var metadata = await CallAsync(new { op = "capture", path });
-                box.Text = metadata.GetProperty("capture").GetString() ?? "";
+                if (SelectedFile is not string path) { Notify("Select a JPEG with a capture date in Files or Review."); return; }
+                await BatchTask("Reading the selected photo’s capture time…", async () =>
+                {
+                    var metadata = await CallAsync(new { op = "capture", path });
+                    box.Text = metadata.GetProperty("capture").GetString() ?? "";
+                });
             });
-        });
+            read.VerticalAlignment = VerticalAlignment.Bottom;
+            AutomationProperties.SetName(read, $"Use selected photo for {box.Header}");
+            return read;
+        }
         var pair = new StackPanel
         {
             Spacing = 6, Visibility = Visibility.Collapsed,
@@ -105,18 +117,18 @@ public sealed partial class MainWindow
             case 0:
                 var prefix = RuleText("Prefix");
                 var suffix = RuleText("Suffix before extension");
-                fields.Children.Add(BatchColumns(prefix, suffix));
+                fields.Children.Add(RustyUi.Pair(prefix, suffix, 330));
                 return () => new { kind = "affix", prefix = prefix.Text, suffix = suffix.Text };
             case 1:
                 var find = RuleText("Find (case-sensitive)");
                 var replace = RuleText("Replace with");
-                fields.Children.Add(BatchColumns(find, replace));
+                fields.Children.Add(RustyUi.Pair(find, replace, 330));
                 return () => new { kind = "replace", find = find.Text, with = replace.Text };
             case 2:
                 var start = RuleNumber("Start", 1, 0, 999999);
                 var digits = RuleNumber("Minimum digits", 3, 1, 9);
                 var append = RuleCheck("Append to current name with a hyphen");
-                fields.Children.Add(BatchColumns(start, digits));
+                fields.Children.Add(RustyUi.Pair(start, digits, 310));
                 fields.Children.Add(append);
                 return () => new { kind = "number", start = Whole(start), digits = Whole(digits), append = append.IsChecked == true };
             case 3:
@@ -136,7 +148,7 @@ public sealed partial class MainWindow
                 var width = RuleNumber("Width (px)", 1600, 1, 16384);
                 var height = RuleNumber("Height (px)", 1600, 1, 16384);
                 var fit = RuleCheck("Fit inside, never enlarge (off stretches to exact size)");
-                fields.Children.Add(BatchColumns(width, height));
+                fields.Children.Add(RustyUi.Pair(width, height, 310));
                 fields.Children.Add(fit);
                 return () => new { kind = "resize", width = Whole(width), height = Whole(height), fit = fit.IsChecked == true };
             case 6:
@@ -154,7 +166,17 @@ public sealed partial class MainWindow
     private void NumberRules()
     {
         for (int i = 0; i < rules.Count; i++)
-            rules[i].Enabled.Content = $"{i + 1}.  {rules[i].Enabled.Tag}";
+        {
+            var rule = rules[i];
+            var name = $"{i + 1}. {rule.Enabled.Tag}";
+            ((TextBlock)rule.Enabled.Content).Text = name;
+            AutomationProperties.SetName(rule.Enabled, name);
+            rule.Earlier.IsEnabled = i > 0;
+            rule.Later.IsEnabled = i + 1 < rules.Count;
+            AutomationProperties.SetName(rule.Earlier, $"Move rule {name} earlier");
+            AutomationProperties.SetName(rule.Later, $"Move rule {name} later");
+            AutomationProperties.SetName(rule.Remove, $"Remove rule {name}");
+        }
     }
 
     private void AddRule(int type, int option = 0, string preset = "")
@@ -171,9 +193,9 @@ public sealed partial class MainWindow
         var remove = IconButton("\uE711", "Remove rule");
         var view = Card(new StackPanel
         {
-            Spacing = 6, Children = { BatchPair(enabled, BatchTools(up, down, remove)), fields }
+            Spacing = 8, Children = { BatchPair(enabled, RustyUi.Toolbar(up, down, remove)), fields }
         });
-        var rule = new BatchRule(view, enabled, read);
+        var rule = new BatchRule(view, enabled, read, up, down, remove);
         void Edit(int offset)
         {
             var i = rules.IndexOf(rule);
@@ -187,6 +209,7 @@ public sealed partial class MainWindow
             }
             NumberRules();
             InvalidateBatch();
+            if (offset != 0) view.StartBringIntoView();
         }
         up.Click += (_, _) => Edit(-1);
         down.Click += (_, _) => Edit(1);
@@ -195,6 +218,7 @@ public sealed partial class MainWindow
         ruleStack.Children.Add(view);
         NumberRules();
         InvalidateBatch();
+        view.StartBringIntoView();
     }
 
     private async Task Recipe(int index)

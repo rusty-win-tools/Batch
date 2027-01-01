@@ -1,0 +1,23 @@
+<UserControl
+    x:Class="RustyPreview.BatchTable"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:RustyPreview">
+    <Grid RowDefinitions="Auto,Auto" RowSpacing="4">
+        <Border x:Name="Titles" Style="{StaticResource Inset}" Padding="12,6,14,6" />
+        <ListView x:Name="Entries" Grid.Row="1" ItemContainerStyle="{StaticResource ResultItem}"
+                  MaxHeight="280" ContainerContentChanging="PrepareEntry">
+            <ListView.ItemTemplate>
+                <DataTemplate x:DataType="local:BatchLine">
+                    <Grid ColumnDefinitions="2.2*,2.2*,1.15*" ColumnSpacing="12"
+                          ToolTipService.ToolTip="{x:Bind Description}" AutomationProperties.Name="{x:Bind Description}">
+                        <TextBlock Text="{x:Bind First}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="{x:Bind Second}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="{x:Bind Status}" TextAlignment="{x:Bind Alignment}"
+                                   Typography.NumeralAlignment="Tabular" Style="{StaticResource Caption}" VerticalAlignment="Center" />
+                    </Grid>
+                </DataTemplate>
+            </ListView.ItemTemplate>
+        </ListView>
+    </Grid>
+</UserControl>
