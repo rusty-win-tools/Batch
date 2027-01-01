@@ -67,6 +67,13 @@ Up to 5,000 files and 32 rules. Use drive-letter paths up to 259 UTF-16 units, w
 
 All processing is local. `%LOCALAPPDATA%\Rusty\Batch.WinUI` holds appearance preferences, the running-instance lock and undo records with paths, file metadata and digests, not image backups. Image copies are staged in the output folder. No telemetry or uploads.
 
+## App updates
+
+**App updates > Check for updates** compares this copy with the latest stable release on GitHub.
+Turn on **Check automatically** for daily checks while the app is open and an in-app notice for each new version.
+Checks are optional and off by default. They request only this app's public release address, never upload
+your files or install anything. Check preferences and results are saved locally.
+
 ## Worksets and offline guide
 
 Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
