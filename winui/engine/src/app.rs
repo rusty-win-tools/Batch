@@ -307,7 +307,7 @@ fn writer(root: &Path) -> Result<File> {
         .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
         .open(root.join("batch.lock"))
         .context(
-            "Cannot reserve undo history. Close any other Batch preview that's applying changes.",
+            "Cannot reserve undo history. Close any other Batch window that's applying changes.",
         )?;
     win::regular(&file.metadata()?)?;
     Ok(file)
